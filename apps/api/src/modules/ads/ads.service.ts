@@ -133,7 +133,8 @@ export class AdsService {
     return this.prisma.ad.findMany({
       where,
       take: query.limit,
-      orderBy: [{ pricePerUnit: 'asc' }, { createdAt: 'desc' }],
+      skip: query.offset,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       include: {
         asset: true,
         user: { select: { id: true, username: true, displayName: true } },

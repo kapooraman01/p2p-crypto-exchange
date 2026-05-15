@@ -18,42 +18,51 @@ export function ChatPanel({ orderId, supportRoom }: { orderId?: string; supportR
   const [roomId, setRoomId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [text, setText] = useState('');
+  const [error, setError] = useState<string | null>(null);
   const socketRef = useRef<Socket | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!me) return;
+    let cancelled = false;
     (async () => {
-      const room = orderId
-        ? await api.post<{ id: string }>(`/chat/order/${orderId}/ensure`)
-        : supportRoom
-          ? await api.post<{ id: string }>(`/chat/support/ensure`)
-          : null;
-      if (!room) return;
-      setRoomId(room.id);
-      const msgs = await api.get<Message[]>(`/chat/${room.id}/messages`);
-      setMessages(msgs);
+      try {
+        const room = orderId
+          ? await api.post<{ id: string }>(`/chat/order/${orderId}/ensure`)
+          : supportRoom
+            ? await api.post<{ id: string }>(`/chat/support/ensure`)
+            : null;
+        if (!room || cancelled) return;
+        setRoomId(room.id);
+        setError(null);
+        const msgs = await api.get<Message[]>(`/chat/${room.id}/messages`);
+        if (cancelled) return;
+        setMessages(msgs);
 
-      const apiOrigin = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
-      const socket = io(apiOrigin, {
-        path: '/realtime',
-        withCredentials: true,
-        transports: ['websocket', 'polling'],
-      });
-      socketRef.current = socket;
-      socket.on('chat:message', (msg: Message & { roomId?: string }) => {
-        if (msg.roomId === undefined || msg.roomId === room.id) {
-          setMessages((cur) => (cur.find((m) => m.id === msg.id) ? cur : [...cur, msg]));
+        const apiOrigin = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
+        const socket = io(apiOrigin, {
+          path: '/realtime',
+          withCredentials: true,
+          transports: ['websocket', 'polling'],
+        });
+        socketRef.current = socket;
+        socket.on('chat:message', (msg: Message & { roomId?: string }) => {
+          if (msg.roomId === undefined || msg.roomId === room.id) {
+            setMessages((cur) => (cur.find((m) => m.id === msg.id) ? cur : [...cur, msg]));
+          }
+        });
+        if (orderId) {
+          socket.emit('chat:joinOrder', { orderId });
+        } else if (supportRoom) {
+          socket.emit('chat:joinSupport');
         }
-      });
-      if (orderId) {
-        socket.emit('chat:joinOrder', { orderId });
-      } else if (supportRoom) {
-        socket.emit('chat:joinSupport');
+      } catch (e: any) {
+        if (!cancelled) setError(e?.message ?? 'Could not load chat');
       }
     })();
 
     return () => {
+      cancelled = true;
       socketRef.current?.disconnect();
       socketRef.current = null;
     };
@@ -77,6 +86,11 @@ export function ChatPanel({ orderId, supportRoom }: { orderId?: string; supportR
   return (
     <div className="card space-y-3">
       <h2 className="font-medium">{supportRoom ? 'Support chat' : 'Order chat'}</h2>
+      {error && (
+        <p className="text-xs text-red-500" role="alert">
+          {error}
+        </p>
+      )}
       <div
         ref={listRef}
         className="h-64 overflow-y-auto rounded-md border border-border bg-muted/30 p-3 space-y-2 text-sm"
