@@ -1,0 +1,36 @@
+{
+  "name": "exchange",
+  "version": "0.0.1",
+  "private": true,
+  "description": "P2P Crypto Exchange (MVP)",
+  "scripts": {
+    "dev": "pnpm -r --parallel run dev",
+    "dev:api": "pnpm --filter @exchange/api run start:dev",
+    "dev:web": "pnpm --filter @exchange/web run dev",
+    "build": "pnpm -r run build",
+    "lint": "pnpm -r run lint",
+    "test": "pnpm -r run test",
+    "infra:up": "docker compose -f infra/docker-compose.yml up -d",
+    "infra:down": "docker compose -f infra/docker-compose.yml down",
+    "infra:logs": "docker compose -f infra/docker-compose.yml logs -f",
+    "db:migrate": "pnpm --filter @exchange/api run db:migrate",
+    "db:seed": "pnpm --filter @exchange/api run db:seed",
+    "db:reset": "pnpm --filter @exchange/api run db:reset"
+  },
+  "engines": {
+    "node": ">=18.19.0"
+  },
+  "packageManager": "pnpm@10.15.0",
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "argon2",
+      "@prisma/client",
+      "@prisma/engines",
+      "prisma",
+      "@nestjs/core",
+      "@scarf/scarf",
+      "msgpackr-extract",
+      "unrs-resolver"
+    ]
+  }
+}

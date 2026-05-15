@@ -1,0 +1,654 @@
+// P2P Crypto Exchange - data model
+// See docs/decisions/ and the plan for the rationale.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// Users / auth / KYC
+// ============================================================
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum KycStatus {
+  NONE
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model User {
+  id            String    @id @default(uuid())
+  email         String    @unique
+  username      String    @unique
+  displayName   String
+  passwordHash  String?
+  role          UserRole  @default(USER)
+  isActive      Boolean   @default(true)
+  totpSecret    String?
+  googleSub     String?   @unique
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  kyc                  KycRecord?
+  passwordResetTokens  PasswordResetToken[]
+  refreshTokens        RefreshToken[]
+  depositAddresses     UserDepositAddress[]
+  accounts             Account[]
+  adsAsAuthor          Ad[]
+  ordersAsBuyer        Order[]              @relation("BuyerOrders")
+  ordersAsSeller       Order[]              @relation("SellerOrders")
+  walletActivities     WalletActivity[]
+  chatMemberships      ChatMember[]
+  chatMessagesAuthored ChatMessage[]
+  disputesOpened       Dispute[]            @relation("OpenedBy")
+  disputesAssigned     Dispute[]            @relation("AssignedTo")
+  notifications        Notification[]
+  deposits             Deposit[]
+  withdrawals          Withdrawal[]
+  auditActionsByMe     AuditLog[]
+
+  @@index([username])
+}
+
+model KycRecord {
+  id              String    @id @default(uuid())
+  userId          String    @unique
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status          KycStatus @default(NONE)
+  provider        String    @default("mock")
+  externalRef     String?
+  fullName        String?
+  country         String?
+  documentRef     String?
+  rejectionReason String?
+  submittedAt     DateTime?
+  decidedAt       DateTime?
+  decidedById     String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+}
+
+model RefreshToken {
+  id         String    @id @default(uuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  replacedBy String?
+  createdAt  DateTime  @default(now())
+
+  @@index([userId])
+}
+
+// ============================================================
+// Assets and the Hot Wallet
+// ============================================================
+
+enum ChainKind {
+  EVM
+  BITCOIN
+  TRON
+  SOLANA
+}
+
+model Asset {
+  id               String    @id @default(uuid())
+  symbol           String    @unique
+  name             String
+  chain            ChainKind
+  decimals         Int
+  contractAddress  String?
+  minConfirmations Int       @default(1)
+  isActive         Boolean   @default(true)
+  createdAt        DateTime  @default(now())
+
+  accounts            Account[]
+  deposits            Deposit[]
+  withdrawals         Withdrawal[]
+  userDepositAddrs    UserDepositAddress[]
+  walletActivities    WalletActivity[]
+  ads                 Ad[]
+  orders              Order[]
+  chainTxs            ChainTx[]
+  chainBalances       ChainBalance[]
+  orphanDeposits      OrphanDeposit[]
+}
+
+model HotWallet {
+  id        String   @id @default(uuid())
+  label     String   @default("primary")
+  createdAt DateTime @default(now())
+
+  addresses HotWalletAddress[]
+}
+
+model HotWalletAddress {
+  id          String    @id @default(uuid())
+  hotWalletId String
+  hotWallet   HotWallet @relation(fields: [hotWalletId], references: [id], onDelete: Cascade)
+  chain       ChainKind
+  address     String
+  createdAt   DateTime  @default(now())
+
+  @@unique([chain, address])
+  @@index([hotWalletId])
+}
+
+model UserDepositAddress {
+  id          String   @id @default(uuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  assetId     String
+  asset       Asset    @relation(fields: [assetId], references: [id])
+  fromAddress String
+  verified    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([userId, assetId])
+  @@index([fromAddress])
+}
+
+// ============================================================
+// Ledger: Accounts, Transactions, Entries
+// ============================================================
+
+enum AccountOwnerKind {
+  USER
+  HOT_WALLET
+  SYSTEM
+}
+
+enum AccountKind {
+  AVAILABLE
+  ESCROW
+  BALANCE
+  DEPOSIT_PENDING
+  WITHDRAWAL_PENDING
+  FEE
+}
+
+model Account {
+  id          String           @id @default(uuid())
+  ownerKind   AccountOwnerKind
+  // For USER accounts. Null for HOT_WALLET and SYSTEM.
+  ownerUserId String?
+  ownerUser   User?            @relation(fields: [ownerUserId], references: [id], onDelete: Restrict)
+  assetId     String
+  asset       Asset            @relation(fields: [assetId], references: [id])
+  accountKind AccountKind
+  createdAt   DateTime         @default(now())
+
+  entries LedgerEntry[]
+
+  @@unique([ownerKind, ownerUserId, assetId, accountKind])
+  @@index([assetId, accountKind])
+}
+
+enum LedgerTransactionKind {
+  DEPOSIT
+  WITHDRAWAL
+  WITHDRAWAL_PENDING
+  WITHDRAWAL_REVERSAL
+  ESCROW_LOCK
+  ESCROW_RELEASE
+  ESCROW_REFUND
+  FEE
+}
+
+model LedgerTransaction {
+  id              String                @id @default(uuid())
+  kind            LedgerTransactionKind
+  idempotencyKey  String                @unique
+  metadata        Json?
+  createdAt       DateTime              @default(now())
+
+  entries          LedgerEntry[]
+  walletActivities WalletActivity[]
+}
+
+model LedgerEntry {
+  id            String  @id @default(uuid())
+  transactionId String
+  transaction   LedgerTransaction @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+  accountId     String
+  account       Account @relation(fields: [accountId], references: [id])
+  assetId       String
+  // Signed; sum across a transaction's entries must equal zero per asset.
+  amount        Decimal @db.Decimal(38, 18)
+  createdAt     DateTime @default(now())
+
+  @@index([transactionId])
+  @@index([accountId])
+}
+
+// ============================================================
+// Wallet activity stream (every attempted movement)
+// ============================================================
+
+enum WalletActivityKind {
+  DEPOSIT_SUBMITTED
+  DEPOSIT_CONFIRMED
+  WITHDRAWAL_REQUESTED
+  WITHDRAWAL_APPROVED
+  WITHDRAWAL_BROADCAST
+  WITHDRAWAL_CONFIRMED
+  WITHDRAWAL_REJECTED
+  ESCROW_LOCK
+  ESCROW_RELEASE
+  ESCROW_REFUND
+  FEE
+  RECONCILE_ORPHAN
+  RECONCILE_DRIFT
+  RECONCILE_HEAL
+}
+
+enum WalletActivityStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  REJECTED
+}
+
+enum WalletActivityDirection {
+  INCOMING
+  OUTGOING
+  INTERNAL
+}
+
+model WalletActivity {
+  id                  String                  @id @default(uuid())
+  userId              String?
+  user                User?                   @relation(fields: [userId], references: [id], onDelete: SetNull)
+  assetId             String
+  asset               Asset                   @relation(fields: [assetId], references: [id])
+  kind                WalletActivityKind
+  status              WalletActivityStatus
+  direction           WalletActivityDirection
+  amount              Decimal                 @db.Decimal(38, 18)
+  relatedEntityType   String?
+  relatedEntityId     String?
+  ledgerTransactionId String?
+  ledgerTransaction   LedgerTransaction?      @relation(fields: [ledgerTransactionId], references: [id], onDelete: SetNull)
+  rejectionReason     String?
+  metadata            Json?
+  createdAt           DateTime                @default(now())
+
+  @@index([userId, createdAt])
+  @@index([assetId, createdAt])
+  @@index([kind, status])
+}
+
+// ============================================================
+// Deposits and Withdrawals
+// ============================================================
+
+enum DepositStatus {
+  PENDING
+  CONFIRMED
+  REJECTED
+}
+
+model Deposit {
+  id            String        @id @default(uuid())
+  userId        String
+  user          User          @relation(fields: [userId], references: [id])
+  assetId       String
+  asset         Asset         @relation(fields: [assetId], references: [id])
+  txHash        String        @unique
+  fromAddress   String
+  amount        Decimal       @db.Decimal(38, 18)
+  confirmations Int           @default(0)
+  status        DepositStatus @default(PENDING)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  @@index([userId, status])
+  @@index([assetId, status])
+}
+
+enum WithdrawalStatus {
+  REQUESTED
+  APPROVED
+  BROADCAST
+  CONFIRMED
+  REJECTED
+}
+
+model Withdrawal {
+  id              String           @id @default(uuid())
+  userId          String
+  user            User             @relation(fields: [userId], references: [id])
+  assetId         String
+  asset           Asset            @relation(fields: [assetId], references: [id])
+  toAddress       String
+  amount          Decimal          @db.Decimal(38, 18)
+  status          WithdrawalStatus @default(REQUESTED)
+  txHash          String?
+  rejectionReason String?
+  approvedById    String?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  @@index([userId, status])
+  @@index([assetId, status])
+}
+
+model OrphanDeposit {
+  id        String   @id @default(uuid())
+  assetId   String
+  asset     Asset    @relation(fields: [assetId], references: [id])
+  txHash    String   @unique
+  fromAddress String
+  amount    Decimal  @db.Decimal(38, 18)
+  resolved  Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
+
+// ============================================================
+// Mock chain state (FakeChainState)
+// ============================================================
+
+enum ChainTxKind {
+  INBOUND
+  OUTBOUND
+}
+
+model ChainTx {
+  id            String      @id @default(uuid())
+  assetId       String
+  asset         Asset       @relation(fields: [assetId], references: [id])
+  chain         ChainKind
+  txHash        String      @unique
+  fromAddress   String
+  toAddress     String
+  amount        Decimal     @db.Decimal(38, 18)
+  kind          ChainTxKind
+  confirmations Int         @default(0)
+  blockNumber   Int?
+  createdAt     DateTime    @default(now())
+
+  @@index([assetId])
+  @@index([toAddress])
+  @@index([fromAddress])
+}
+
+model ChainBalance {
+  id        String    @id @default(uuid())
+  assetId   String
+  asset     Asset     @relation(fields: [assetId], references: [id])
+  chain     ChainKind
+  address   String
+  balance   Decimal   @db.Decimal(38, 18) @default(0)
+  updatedAt DateTime  @updatedAt
+
+  @@unique([assetId, chain, address])
+  @@index([chain, address])
+}
+
+// ============================================================
+// Payment methods and Ads
+// ============================================================
+
+model PaymentMethod {
+  id           String   @id @default(uuid())
+  code         String   @unique
+  displayName  String
+  fieldSchema  Json
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  adPaymentMethods AdPaymentMethod[]
+}
+
+model FiatCurrency {
+  code      String   @id // ISO code, e.g. USD, INR
+  name      String
+  symbol    String?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+}
+
+enum AdKind {
+  BUY
+  SELL
+}
+
+enum AdStatus {
+  ACTIVE
+  PAUSED
+  CLOSED
+}
+
+model Ad {
+  id              String   @id @default(uuid())
+  kind            AdKind
+  userId          String
+  user            User     @relation(fields: [userId], references: [id])
+  assetId         String
+  asset           Asset    @relation(fields: [assetId], references: [id])
+  fiatCurrency    String
+  pricePerUnit    Decimal  @db.Decimal(20, 8)
+  totalAmount     Decimal  @db.Decimal(38, 18)
+  availableAmount Decimal  @db.Decimal(38, 18)
+  minOrderFiat    Decimal  @db.Decimal(20, 8)
+  maxOrderFiat    Decimal  @db.Decimal(20, 8)
+  terms           String?
+  status          AdStatus @default(ACTIVE)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  paymentMethods AdPaymentMethod[]
+  orders         Order[]
+
+  @@index([kind, assetId, fiatCurrency, status])
+  @@index([userId])
+}
+
+model AdPaymentMethod {
+  id              String        @id @default(uuid())
+  adId            String
+  ad              Ad            @relation(fields: [adId], references: [id], onDelete: Cascade)
+  paymentMethodId String
+  paymentMethod   PaymentMethod @relation(fields: [paymentMethodId], references: [id])
+  fieldsEncrypted Bytes
+
+  @@unique([adId, paymentMethodId])
+}
+
+// ============================================================
+// Orders
+// ============================================================
+
+enum OrderStatus {
+  CREATED
+  ACCEPTED
+  PAID
+  COMPLETED
+  CANCELLED
+  DISPUTED
+}
+
+model Order {
+  id              String      @id @default(uuid())
+  adId            String
+  ad              Ad          @relation(fields: [adId], references: [id])
+  buyerId         String
+  buyer           User        @relation("BuyerOrders", fields: [buyerId], references: [id])
+  sellerId        String
+  seller          User        @relation("SellerOrders", fields: [sellerId], references: [id])
+  assetId         String
+  asset           Asset       @relation(fields: [assetId], references: [id])
+  cryptoAmount    Decimal     @db.Decimal(38, 18)
+  fiatAmount      Decimal     @db.Decimal(20, 8)
+  fiatCurrency    String
+  pricePerUnit    Decimal     @db.Decimal(20, 8)
+  paymentMethodId String?
+  status          OrderStatus @default(CREATED)
+  acceptedAt      DateTime?
+  paidAt          DateTime?
+  releasedAt      DateTime?
+  cancelledAt     DateTime?
+  expiresAt       DateTime?
+  proofKey        String?
+  escrowTxId      String?
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  dispute     Dispute?
+  chatRoom    ChatRoom?
+
+  @@index([buyerId, status])
+  @@index([sellerId, status])
+  @@index([status, createdAt])
+}
+
+// ============================================================
+// Chat
+// ============================================================
+
+enum ChatRoomKind {
+  ORDER
+  SUPPORT
+}
+
+enum ChatRoomStatus {
+  ACTIVE
+  CLOSED
+}
+
+model ChatRoom {
+  id        String         @id @default(uuid())
+  kind      ChatRoomKind
+  orderId   String?        @unique
+  order     Order?         @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  status    ChatRoomStatus @default(ACTIVE)
+  createdAt DateTime       @default(now())
+  closedAt  DateTime?
+
+  members  ChatMember[]
+  messages ChatMessage[]
+
+  @@index([kind, status])
+}
+
+model ChatMember {
+  id        String    @id @default(uuid())
+  roomId    String
+  room      ChatRoom  @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  isAdmin   Boolean   @default(false)
+  joinedAt  DateTime  @default(now())
+
+  @@unique([roomId, userId])
+}
+
+model ChatMessage {
+  id        String    @id @default(uuid())
+  roomId    String
+  room      ChatRoom  @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  authorId  String?
+  author    User?     @relation(fields: [authorId], references: [id], onDelete: SetNull)
+  body      String
+  attachmentKey String?
+  createdAt DateTime  @default(now())
+
+  @@index([roomId, createdAt])
+}
+
+// ============================================================
+// Disputes
+// ============================================================
+
+enum DisputeResolution {
+  UNRESOLVED
+  RELEASED_TO_BUYER
+  REFUNDED_TO_SELLER
+}
+
+model Dispute {
+  id             String            @id @default(uuid())
+  orderId        String            @unique
+  order          Order             @relation(fields: [orderId], references: [id])
+  openedById     String
+  openedBy       User              @relation("OpenedBy", fields: [openedById], references: [id])
+  assignedToId   String?
+  assignedTo     User?             @relation("AssignedTo", fields: [assignedToId], references: [id])
+  resolution     DisputeResolution @default(UNRESOLVED)
+  reason         String?
+  resolvedAt     DateTime?
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+}
+
+// ============================================================
+// Notifications
+// ============================================================
+
+enum NotificationKind {
+  KYC_APPROVED
+  KYC_REJECTED
+  ORDER_ACCEPTED
+  ORDER_PAID
+  ORDER_RELEASED
+  ORDER_CANCELLED
+  ORDER_DISPUTED
+  WITHDRAWAL_APPROVED
+  WITHDRAWAL_REJECTED
+  WITHDRAWAL_CONFIRMED
+  DEPOSIT_CONFIRMED
+  GENERIC
+}
+
+model Notification {
+  id        String           @id @default(uuid())
+  userId    String
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind      NotificationKind
+  payload   Json?
+  readAt    DateTime?
+  createdAt DateTime         @default(now())
+
+  @@index([userId, createdAt])
+}
+
+// ============================================================
+// Audit log
+// ============================================================
+
+model AuditLog {
+  id        String   @id @default(uuid())
+  actorId   String?
+  actor     User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  action    String
+  target    String?
+  payload   Json?
+  createdAt DateTime @default(now())
+
+  @@index([actorId, createdAt])
+  @@index([action, createdAt])
+}
