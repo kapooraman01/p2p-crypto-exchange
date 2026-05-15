@@ -16,14 +16,26 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 export class ChatService {
   constructor(private readonly prisma: PrismaService) {}
 
-  /** Ensure an order room exists with buyer + seller as members. */
+  /**
+   * Ensure an order room exists with buyer + seller as members.
+   *
+   * This endpoint is hit by several callers in parallel (React StrictMode
+   * remounts in dev, the HTTP /ensure call + a Socket.IO chat:joinOrder),
+   * so it MUST be safe against two concurrent transactions both seeing
+   * "no room" and racing to create one. `ChatRoom.orderId` is `@unique`,
+   * so the loser would otherwise hit a P2002. We catch that and re-fetch.
+   */
   async ensureOrderRoom(orderId: string) {
     const order = await this.prisma.order.findUnique({ where: { id: orderId } });
     if (!order) throw new NotFoundException('Order not found');
-    return this.prisma.$transaction(async (tx) => {
-      let room = await tx.chatRoom.findUnique({ where: { orderId } });
-      if (!room) {
-        room = await tx.chatRoom.create({
+
+    // Fast path: room already exists.
+    const fast = await this.prisma.chatRoom.findUnique({ where: { orderId } });
+    if (fast) return fast;
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const room = await tx.chatRoom.create({
           data: { kind: ChatRoomKind.ORDER, orderId, status: ChatRoomStatus.ACTIVE },
         });
         await tx.chatMember.createMany({
@@ -33,13 +45,36 @@ export class ChatService {
           ],
           skipDuplicates: true,
         });
+        return room;
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        // A concurrent caller won the race. Return their room.
+        const room = await this.prisma.chatRoom.findUnique({ where: { orderId } });
+        if (room) return room;
       }
-      return room;
-    });
+      throw err;
+    }
   }
 
-  /** Ensure a user's support room exists. */
+  /**
+   * Ensure a user's support room exists.
+   *
+   * There is no DB-level unique constraint enforcing "one support room
+   * per user", so two truly concurrent calls could in theory create two
+   * rooms. We cut down the common StrictMode/double-mount double-create
+   * by checking outside the transaction first.
+   */
   async ensureSupportRoom(userId: string) {
+    const fast = await this.prisma.chatRoom.findFirst({
+      where: {
+        kind: ChatRoomKind.SUPPORT,
+        status: ChatRoomStatus.ACTIVE,
+        members: { some: { userId, isAdmin: false } },
+      },
+    });
+    if (fast) return fast;
+
     return this.prisma.$transaction(async (tx) => {
       const existing = await tx.chatRoom.findFirst({
         where: {
